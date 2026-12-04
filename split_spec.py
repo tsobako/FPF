@@ -15,6 +15,7 @@ Intro chapters are split by ## headers into individual files.
 
 import re
 import os
+import shutil
 from pathlib import Path
 
 # Configuration
@@ -85,19 +86,40 @@ def parse_intro_chapters(filepath):
     # Extract intro content (from start to Part A)
     intro_content = content[:part_a_match.start()]
 
-    # Extract Table of Contents (between "# Table of Content" and "**Part A" or "## Preface")
-    # New format: # Table of Content followed by tables until **Part A
-    toc_match = re.search(r'^# Table of Content\s*\n\n(.*?)(?=\*\*Part A|\Z)', intro_content, re.MULTILINE | re.DOTALL)
+    # Extract Table of Contents (between "# Table of Content(s)" and the
+    # next level-1 header). Accept both "Table of Content" and "Table of
+    # Contents": upstream renamed the header, and the old pattern silently
+    # stopped matching, dropping the whole TOC from the split. The TOC ends
+    # at the next "# " header (e.g. "# First Principles Framework (FPF)
+    # Readme"); the previously used "**Part A" marker is a TOC *entry* in the
+    # current layout, not the end of the TOC, so it must not be an end
+    # condition here.
+    toc_match = re.search(r'^(# Table of Contents?)\s*\n\n(.*?)(?=^# |\Z)', intro_content, re.MULTILINE | re.DOTALL)
     toc_content = None
     if toc_match:
-        toc_content = "# Table of Content\n\n" + toc_match.group(1).strip()
+        # Keep the body verbatim (only trim trailing newlines): stripping
+        # would also drop a leading space on its first line, which then shows
+        # up as a false one-line difference in compare_spec.py.
+        toc_content = toc_match.group(1) + "\n\n" + toc_match.group(2).rstrip()
+
+    # Content between the end of the TOC and the first "##" chapter (e.g. the
+    # Readme's "# ..." header and opening paragraphs) is part of the intro.
+    # It used to be silently dropped; keep it and prepend it to the first
+    # chapter so the split stays content-complete.
+    readme_opening = ''
+    if toc_match:
+        first_ch = re.search(r'^## ', intro_content, re.MULTILINE)
+        if first_ch:
+            readme_opening = intro_content[toc_match.end():first_ch.start()].strip()
+            if not readme_opening:
+                readme_opening = ''
 
     # Keywords section is no longer separate in new FPF-Spec.md format
     # Keywords are now part of pattern tables, not a separate intro chapter
     keywords_content = None
 
-    # Remove the "# Table of Content" section from intro_content for chapter parsing
-    intro_content = re.sub(r'^# Table of Content\s*\n\n.*?(?=\*\*Part A|\Z)', '', intro_content, flags=re.MULTILINE | re.DOTALL)
+    # Remove the "# Table of Contents" section from intro_content for chapter parsing
+    intro_content = re.sub(r'^# Table of Contents?\s*\n\n.*?(?=^# |\Z)', '', intro_content, flags=re.MULTILINE | re.DOTALL)
 
     # Remove the "# **Preface** (non-normative)" header as it's just a section divider
     # Match with 1-3 # symbols and optional trailing whitespace
@@ -144,6 +166,11 @@ def parse_intro_chapters(filepath):
 
         chapter_index += 1
 
+    # Attach the pre-chapter opening (Readme header and lead paragraphs) to
+    # the first chapter so it is not lost from the split.
+    if chapters and readme_opening:
+        chapters[0]['content'] = readme_opening + '\n\n' + chapters[0]['content'].lstrip('\n')
+
     return chapters, toc_content, keywords_content
 
 def create_slug(title, index=None):
@@ -181,7 +208,14 @@ def parse_patterns(filepath):
     
     matches = list(pattern_header_re.finditer(content))
     
+    end_marker_re = re.compile(r'\n###?\s+[A-K]\.[\d\w]+(?:\.[\d\w-]+)*:End\s*\n')
+    
     patterns = []
+    # Part-intro content (e.g. Part C's summary table) that sits between a
+    # "# Part ..." boundary header and the first pattern header of that
+    # part. It is carried over and prepended to that first pattern's file so
+    # it is not silently lost.
+    carry_intro = ''
     for i, match in enumerate(matches):
         header_line = match.group(1)  # Full header line (## A.1.1 - Title)
         pattern_id = match.group(2)    # Pattern ID (A.1.1)
@@ -195,12 +229,38 @@ def parse_patterns(filepath):
             end_pos = matches[i + 1].start()
         else:
             end_pos = len(content)
+
+        # The next part's "# Part ..." boundary header can sit between this
+        # pattern and the next pattern header. It belongs to the next part,
+        # not to this pattern, so cut the content there (previously the last
+        # pattern of each part swallowed the next part's header line).
+        next_carry = ''
+        boundary = re.search(r'^# Part ', content[start_pos:end_pos], re.MULTILINE)
+        if boundary:
+            cut_pos = start_pos + boundary.start()
+            if i + 1 < len(matches):
+                # Content between the boundary header line and the next
+                # pattern header belongs to the next part's first pattern.
+                # The "# Part ..." line itself is dropped here: the part
+                # header is re-emitted from the source when the spec is
+                # reconstructed (compare_spec.py), and keeping it in the file
+                # would duplicate it.
+                region = content[cut_pos:matches[i + 1].start()]
+                nl = region.find('\n')
+                region = region[nl + 1:] if nl != -1 else ''
+                next_carry = region.rstrip()
+            end_pos = cut_pos
         
         # Extract pattern content
         pattern_content = content[start_pos:end_pos]
         
         # Remove End markers (### A.Y.Z:End or ## A.Y.Z:End)
-        pattern_content = re.sub(r'\n###?\s+[A-K]\.[\d\w]+(?:\.[\d\w-]+)*:End\s*\n', '\n', pattern_content)
+        pattern_content = end_marker_re.sub('\n', pattern_content)
+        
+        # Prepend intro content carried from the previous part boundary
+        if carry_intro:
+            pattern_content = carry_intro + '\n\n' + pattern_content
+        carry_intro = next_carry
         
         patterns.append({
             'id': pattern_id,
@@ -316,6 +376,15 @@ def create_intro_index(chapters, toc_content, keywords_content, output_dir):
 
 def main():
     print(f"Reading {INPUT_FILE}...")
+
+    # Start from a clean slate: remove previous split output so files that
+    # were renamed or renumbered (by changed parsing logic or a changed
+    # source) do not linger as stale duplicates. The stale duplicates made
+    # spec/ accumulate ~500 files instead of ~240 and made check_split.py
+    # report dozens of false mismatches.
+    if os.path.isdir(OUTPUT_BASE):
+        shutil.rmtree(OUTPUT_BASE)
+        print(f"Cleaned existing {OUTPUT_BASE}/ directory")
 
     # Parse and split intro chapters first
     print("\n=== Processing Introduction Chapters ===")

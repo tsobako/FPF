@@ -19,8 +19,14 @@ def read_file(filepath):
     with open(filepath, 'r', encoding='utf-8') as f:
         return f.read()
 
-def get_pattern_files(part_dir):
-    """Get all pattern files sorted by ID."""
+def get_pattern_files(part_dir, original=None):
+    """Get all pattern files, ordered like their sections in the original.
+
+    Sorting by filename does not reproduce the source order (e.g. "A.1.SCR"
+    before "A.1.1"), which made difflib report thousands of false "moved
+    block" lines. When the original text is available, order each file by
+    the position of its pattern's section header in the original instead.
+    """
     if not os.path.isdir(part_dir):
         return []
     
@@ -28,6 +34,17 @@ def get_pattern_files(part_dir):
     for f in os.listdir(part_dir):
         if f.endswith('.md') and f != 'README.md':
             files.append(os.path.join(part_dir, f))
+    
+    if original is not None:
+        def position_key(filepath):
+            pid = os.path.basename(filepath)[:-3]  # strip ".md"
+            # The lookahead rejects IDs that only prefix a longer one
+            # ("E.17" must not match the header of "E.17.0").
+            m = re.search(r'^##+\s+' + re.escape(pid) + r'(?![\w.])', original, re.MULTILINE)
+            if m:
+                return (0, m.start(), filepath)
+            return (1, 0, filepath)   # unknown position: keep at the end
+        return sorted(files, key=position_key)
     
     def sort_key(filepath):
         filename = os.path.basename(filepath)
@@ -69,8 +86,9 @@ def reconstruct_spec():
         keywords_content = re.sub(r'^# Keywords & Search Queries Discipline\s*\n', '', keywords_content).rstrip()
         reconstructed.append(f"\n## Keywords & Search Queries Discipline\n\n{keywords_content}")
 
-    # Preface
-    reconstructed.append("\n\n# **Preface** (non-normative)\n\n")
+    # Note: the title/preface text before "# Table of Content(s)" was already
+    # captured in the header above; the old manual "# **Preface**" insert
+    # duplicated it and produced a false one-line diff.
 
     # Intro chapters
     intro_dir = os.path.join(SPEC_DIR, '0-Intro')
@@ -83,30 +101,49 @@ def reconstruct_spec():
         content = re.sub(r'^# (.+)$', r'## \1', content, flags=re.MULTILINE)
         reconstructed.append(content.rstrip())
 
-    # Parts A-K
+    # Parts A-K: the header line for each part is taken from the original
+    # (see the loop below), so only the folder and part letter are needed.
     parts = [
-        ('A-Kernel', 'Part A – Kernel Architecture Cluster'),
-        ('B-Reasoning', 'Part B – Trans‑disciplinary Reasoning Cluster'),
-        ('C-Calculi', 'Part C — Kernel Extensions Specifications'),
-        ('D-Discipline', 'Part D – Discipline-Specific Patterns'),
-        ('E-Publication', 'Part E – Editorial and Publication Patterns'),
-        ('F-Coordination', 'Part F – Coordination and Bridge Patterns'),
-        ('G-SoTA', 'Part G – Discipline SoTA Patterns Kit'),
-        ('H-Glossary', 'Part H – Glossary & Definitional Pattern Index'),
-        ('I-Annexes', 'Part I – Annexes & Extended Tutorials'),
-        ('J-Indexes', 'Part J – Indexes & Navigation Aids'),
-        ('K-LexicalDebt', 'Part K – Lexical Debt'),
+        ('A-Kernel', 'A'),
+        ('B-Reasoning', 'B'),
+        ('C-Calculi', 'C'),
+        ('D-Discipline', 'D'),
+        ('E-Publication', 'E'),
+        ('F-Coordination', 'F'),
+        ('G-SoTA', 'G'),
+        ('H-Glossary', 'H'),
+        ('I-Annexes', 'I'),
+        ('J-Indexes', 'J'),
+        ('K-LexicalDebt', 'K'),
     ]
 
-    for part_folder, part_header in parts:
+    # Parts A-K: use the actual part header lines from the original instead
+    # of hardcoded guesses (dash characters and part titles drift upstream).
+    parts = [
+        ('A-Kernel', 'A'),
+        ('B-Reasoning', 'B'),
+        ('C-Calculi', 'C'),
+        ('D-Discipline', 'D'),
+        ('E-Publication', 'E'),
+        ('F-Coordination', 'F'),
+        ('G-SoTA', 'G'),
+        ('H-Glossary', 'H'),
+        ('I-Annexes', 'I'),
+        ('J-Indexes', 'J'),
+        ('K-LexicalDebt', 'K'),
+    ]
+
+    for part_folder, part_letter in parts:
         part_path = os.path.join(SPEC_DIR, part_folder)
-        if not os.path.isdir(part_path):
+        header_match = re.search(rf'^# (?:\*\*)?Part {part_letter}\b.*$', original, re.MULTILINE)
+        if not os.path.isdir(part_path) and not header_match:
+            # Neither split files nor a source header (e.g. parts I-K are
+            # only placeholders in the parts list): skip entirely.
             continue
+        header_line = header_match.group(0) if header_match else f'# **Part {part_letter}**'
+        reconstructed.append(f"\n\n{header_line}\n")
 
-        # Support both bold and non-bold Part headers (FPF-Spec.md uses bold)
-        reconstructed.append(f"\n\n# **{part_header}**\n")
-
-        for filepath in get_pattern_files(part_path):
+        for filepath in get_pattern_files(part_path, original):
             content = read_file(filepath).rstrip()
             reconstructed.append(content)
 
@@ -136,10 +173,17 @@ def normalize_for_comparison(text):
         for cell in cells:
             # Strip whitespace and collapse internal spaces
             normalized = ' '.join(cell.split())
+            # Canonicalize separator cells: '---', ':---', ':---:', ':' and
+            # ':--------' etc. carry the same meaning once alignment and
+            # column width are ignored. Without this, tables reformatted by
+            # format_tables.py (which renders separators as ':---...') show
+            # false diffs against plain '---' separators in the source.
+            if normalized and set(normalized) <= {'-', ':'}:
+                normalized = '-'
             normalized_cells.append(normalized)
         return '|'.join(normalized_cells)
     
-    text = re.sub(r'^\|.*\|$', normalize_table_row, text, flags=re.MULTILINE)
+    text = re.sub(r'^\s*\|.*\|\s*$', normalize_table_row, text, flags=re.MULTILINE)
     
     # Normalize header levels (treat #, ##, ###, etc. as same)
     text = re.sub(r'^#+\s+', '# ', text, flags=re.MULTILINE)

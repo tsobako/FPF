@@ -28,10 +28,17 @@ def normalize_text(text):
         normalized_cells = []
         for cell in cells:
             normalized = ' '.join(cell.split())
+            # Canonicalize separator cells: '---', ':---', ':---:', ':' and
+            # ':--------' etc. carry the same meaning once alignment and
+            # column width are ignored. Without this, tables reformatted by
+            # format_tables.py (which renders separators as ':---...') show
+            # false mismatches against plain '---' separators in the source.
+            if normalized and set(normalized) <= {'-', ':'}:
+                normalized = '-'
             normalized_cells.append(normalized)
         return '|'.join(normalized_cells)
     
-    text = re.sub(r'^\|.*\|$', normalize_table_row, text, flags=re.MULTILINE)
+    text = re.sub(r'^\s*\|.*\|\s*$', normalize_table_row, text, flags=re.MULTILINE)
     
     # Normalize whitespace
     text = re.sub(r'\s+', ' ', text)
@@ -46,34 +53,46 @@ def get_all_split_files():
                 files.append(os.path.join(root, filename))
     return sorted(files)
 
-def check_content_exists(content, original, filename):
-    """Check if content exists in original (ignoring table formatting)."""
-    # Normalize both texts
+def check_content_exists(content, original_norm):
+    """Check if content exists in the pre-normalized original text.
+
+    Callers pass the already-normalized original: normalizing the ~19 MB
+    FPF-Spec.md once (instead of once per split file) keeps the check fast.
+    """
     content_norm = normalize_text(content)
-    original_norm = normalize_text(original)
-    
-    # Check if normalized content exists in original
+
+    # Fast path: full normalized content is a contiguous substring.
     if content_norm in original_norm:
         return True, None
-    
-    # Try to find what's missing (check first 100 words)
+
     content_words = content_norm.split()
-    original_words = original_norm.split()
-    
-    check_len = min(100, len(content_words))
-    check_text = ' '.join(content_words[:check_len])
-    
-    if check_text in original_norm:
+    if not content_words:
         return True, None
-    
-    # Find where content diverges
-    for i in range(len(content_words) - 10):
-        chunk = ' '.join(content_words[i:i+10])
-        if chunk not in original_norm:
-            context = ' '.join(content_words[max(0,i-5):i+15])
-            return False, f"Missing at word {i}: ...{context}..."
-    
-    return False, "Content not found"
+
+    # Heuristic shortcut (kept from the original design): if the first 100
+    # words match, accept the file.
+    check_len = min(100, len(content_words))
+    if ' '.join(content_words[:check_len]) in original_norm:
+        return True, None
+
+    # Locate the divergence point with a binary search on the matching
+    # prefix: if the first k words occur contiguously in the original, then
+    # so do the first k-1 words. This needs O(log n) substring searches
+    # instead of one 19 MB search per word, which is what made the previous
+    # linear scan take minutes per failing file.
+    lo, hi = 0, len(content_words)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if ' '.join(content_words[:mid]) in original_norm:
+            lo = mid
+        else:
+            hi = mid - 1
+
+    # The first 10-word window that cannot match starts at most 9 words
+    # before the end of the matching prefix.
+    miss = max(0, lo - 9)
+    context = ' '.join(content_words[max(0, miss - 5):miss + 15])
+    return False, f"Missing at word {miss}: ...{context}..."
 
 def main():
     print("=" * 80)
@@ -89,19 +108,22 @@ def main():
     original = read_file(INPUT_FILE)
     print(f"Original size: {len(original):,} chars")
     
+    print("Normalizing original (once, reused for all files)...")
+    original_norm = normalize_text(original)
+    
     split_files = get_all_split_files()
     print(f"Found {len(split_files)} split files\n")
     
     results = []
     missing_content = []
     
-    for filepath in split_files:
+    for idx, filepath in enumerate(split_files, 1):
         content = read_file(filepath)
         
         # Remove file's own header for comparison
         content_no_header = re.sub(r'^# .+$\n', '', content, flags=re.MULTILINE)
         
-        exists, error = check_content_exists(content_no_header, original, filepath)
+        exists, error = check_content_exists(content_no_header, original_norm)
         
         rel_path = filepath.replace(SPEC_DIR + '/', '')
         if exists:
@@ -109,6 +131,10 @@ def main():
         else:
             results.append(('❌', rel_path, error))
             missing_content.append((rel_path, error))
+        
+        # Progress: without this the run looks stuck for its whole duration.
+        if idx % 50 == 0 or idx == len(split_files):
+            print(f"  checked {idx}/{len(split_files)} files", flush=True)
     
     # Print results
     print("=" * 80)

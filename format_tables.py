@@ -11,6 +11,7 @@ Ensures:
 """
 
 import os
+import re
 
 SPEC_DIR = "spec"
 
@@ -40,13 +41,19 @@ def is_table_separator(line):
 
 
 def parse_table_row(line):
-    """Parse a table row line into cells (stripped of pipe delimiters)."""
+    """Parse a table row line into cells (stripped of pipe delimiters).
+
+    Splits only on pipes that are column delimiters. A cell may contain an
+    escaped pipe ('\\|'); splitting on every '|' used to break such rows
+    into phantom cells, and format_table_block then silently dropped the
+    cells beyond the header's column count — truncating row content.
+    """
     stripped = line.strip()
     if stripped.startswith('|'):
         stripped = stripped[1:]
-    if stripped.endswith('|'):
+    if stripped.endswith('|') and not stripped.endswith('\\|'):
         stripped = stripped[:-1]
-    cells = [cell.strip() for cell in stripped.split('|')]
+    cells = [cell.strip() for cell in re.split(r'(?<!\\)\|', stripped)]
     return cells
 
 
@@ -71,19 +78,24 @@ def format_table_block(table_lines):
     if len(table_lines) < 3:
         return table_lines
 
-    rows = []
+    pairs = []   # (original line, parsed cells)
     for line in table_lines:
         cells = parse_table_row(line)
         if cells:
-            rows.append(cells)
+            pairs.append((line, cells))
 
-    if len(rows) < 3:
+    if len(pairs) < 3:
         return table_lines
 
-    header = rows[0]
-    sep_cells = rows[1]
-    data_rows = rows[2:]
+    header = pairs[0][1]
+    sep_cells = pairs[1][1]
+    data_pairs = pairs[2:]
     num_cols = len(header)
+
+    # If the header and the separator row disagree on the column count, the
+    # table cannot be parsed reliably; leave it untouched.
+    if len(sep_cells) != num_cols:
+        return table_lines
 
     # Calculate max width for EACH column independently
     # Width = content width + 2 (for leading/trailing spaces)
@@ -93,9 +105,10 @@ def format_table_block(table_lines):
         # Header cell
         if col_idx < len(header):
             max_w = max(max_w, len(header[col_idx]))
-        # Data cells
-        for row in data_rows:
-            if col_idx < len(row):
+        # Data cells (only rows that will actually be formatted; rows with a
+        # different column count are kept verbatim and must not affect widths)
+        for _line, row in data_pairs:
+            if len(row) == num_cols and col_idx < len(row):
                 max_w = max(max_w, len(row[col_idx]))
         # Add 2 for leading/trailing spaces, minimum width of 3 (1 char + 2 spaces)
         col_widths.append(max(3, max_w + 2))
@@ -139,7 +152,14 @@ def format_table_block(table_lines):
     formatted.append('|' + '|'.join(sep_parts) + '|')
 
     # Data rows: "| cell | cell |" format - spaces at first/last position
-    for row in data_rows:
+    for line, row in data_pairs:
+        if len(row) != num_cols:
+            # The row's real column count differs from the header's (usually
+            # raw '|' characters inside a cell, which cannot be told apart
+            # from delimiters). Reformatting would drop cells and truncate
+            # the row, so keep it exactly as written.
+            formatted.append(line.rstrip('\n'))
+            continue
         row_parts = []
         for i in range(num_cols):
             cell = row[i] if i < len(row) else ''
